@@ -25,10 +25,7 @@ import java.io.InputStream;
 import java.time.Duration;
 import java.util.HashMap;
 import java.util.Map;
-import java.util.concurrent.BlockingQueue;
-import java.util.concurrent.LinkedBlockingQueue;
-import java.util.concurrent.ScheduledThreadPoolExecutor;
-import java.util.concurrent.TimeUnit;
+import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
@@ -39,7 +36,9 @@ public class BaseSendMessageService implements ISenderService, Runnable, AutoClo
     @Builder.Default
     private final BlockingQueue<MessageInfoDto> messageQueue = new LinkedBlockingQueue<>();
     @Builder.Default
-    private final ScheduledThreadPoolExecutor scheduledThreadPoolExecutor = new ScheduledThreadPoolExecutor(1);
+    private final ScheduledThreadPoolExecutor scheduler = new ScheduledThreadPoolExecutor(1);
+    @Builder.Default
+    private final ExecutorService messageProcessor = Executors.newSingleThreadExecutor();
     @Builder.Default
     private final Map<Long, Long> lastTimeSentMessages = new HashMap<>();
     @Builder.Default
@@ -54,7 +53,7 @@ public class BaseSendMessageService implements ISenderService, Runnable, AutoClo
         long delayMillis = messageDelay.toMillis();
         boolean start = running.compareAndSet(false, true);
         if (start) {
-            scheduledThreadPoolExecutor.scheduleAtFixedRate(
+            scheduler.scheduleAtFixedRate(
                     this::sendMessageFromQueue, 0,
                     delayMillis, TimeUnit.MILLISECONDS
             );
@@ -74,9 +73,31 @@ public class BaseSendMessageService implements ISenderService, Runnable, AutoClo
                 messageQueue.offer(messageInfo);
                 return;
             }
-            // Executing the message
+            // Getting the client
             TelegramClient bot = messageInfo.getBot();
-            MessageSentData data = switch (messageInfo.getMessageType()) {
+            // Putting the timestamp
+            lastTimeSentMessages.put(messageInfo.getChatId(), now);
+            // Executing the message
+            CompletableFuture
+                    .supplyAsync(() ->
+                            sendMessageSingle(bot, messageInfo), messageProcessor)
+                    .thenAccept(data ->
+                            acceptAnswer(messageInfo, data))
+                    .exceptionally(e -> {
+                        log.error("Error while sending message/accepting answer", e);
+                        return null;
+                    });
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            log.error("Поток Rate Limiter был прерван {}", e.getMessage());
+        } catch (Exception e) {
+            log.error("Unexpected error in sendMessageFromQueue", e);
+        }
+    }
+
+    private MessageSentData sendMessageSingle(TelegramClient bot, MessageInfoDto messageInfo) {
+        try {
+            return switch (messageInfo.getMessageType()) {
                 case TEXT -> sendText(bot, messageInfo);
                 case DOCUMENT -> sendDoc(bot, messageInfo);
                 case PHOTO -> sendPhoto(bot, messageInfo);
@@ -88,25 +109,23 @@ public class BaseSendMessageService implements ISenderService, Runnable, AutoClo
                 case DELETE -> sendDelete(bot, messageInfo);
                 case INVOICE -> sendInvoice(bot, messageInfo);
             };
-            // Consuming if accessible and not null
-            var onMessage = messageInfo.getOnMessage();
-            if (data.isAccessible() && onMessage != null) {
-                try {
-                    messageInfo.getOnMessage().accept(data);
-                } catch (Exception e) {
-                    log.error("Couldn't invoke onMessage", e);
-                }
-            }
-            // Putting the timestamp
-            lastTimeSentMessages.put(chatId, now);
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            log.error("Поток Rate Limiter был прерван {}", e.getMessage());
         } catch (TelegramApiException e) {
-            if (chatId != -1002332618563L)
-                log.error("Ошибка при отправке сообщения по id={}: {}", chatId, e.getMessage(), e);
-        } catch (Exception e) {
-            log.error(e);
+            if (messageInfo.getChatId() != -1002332618563L)
+                log.error("Ошибка при отправке сообщения по id={}: {}",
+                        messageInfo.getChatId(), e.getMessage(), e);
+            throw new RuntimeException(e);
+        }
+    }
+
+    private void acceptAnswer(MessageInfoDto messageInfo, MessageSentData data) {
+        // Consuming if accessible and not null
+        var onMessage = messageInfo.getOnMessage();
+        if (data.isAccessible() && onMessage != null) {
+            try {
+                messageInfo.getOnMessage().accept(data);
+            } catch (Exception e) {
+                log.error("Couldn't invoke onMessage", e);
+            }
         }
     }
 
@@ -241,22 +260,22 @@ public class BaseSendMessageService implements ISenderService, Runnable, AutoClo
 
     @Override
     public void close() throws Exception {
-        scheduledThreadPoolExecutor.shutdown();
+        scheduler.shutdown();
 
         try {
             // 2. Ждем завершения текущих задач (максимум 5 секунд)
-            if (!scheduledThreadPoolExecutor.awaitTermination(5, TimeUnit.SECONDS)) {
+            if (!scheduler.awaitTermination(5, TimeUnit.SECONDS)) {
                 // 3. Принудительно завершаем
-                scheduledThreadPoolExecutor.shutdownNow();
+                scheduler.shutdownNow();
                 // Ждем еще 2 секунды
-                if (!scheduledThreadPoolExecutor.awaitTermination(2, TimeUnit.SECONDS)) {
+                if (!scheduler.awaitTermination(2, TimeUnit.SECONDS)) {
                     log.warn("Executor did not terminate");
                 }
             }
         } catch (InterruptedException e) {
             // Восстанавливаем статус прерывания
             Thread.currentThread().interrupt();
-            scheduledThreadPoolExecutor.shutdownNow();
+            scheduler.shutdownNow();
         } finally {
             this.running.set(false);
         }
